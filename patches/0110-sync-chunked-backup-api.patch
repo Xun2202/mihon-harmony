@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xun2202 <98207886+Xun2202@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:49:39 +0000
+Subject: [PATCH] sync: collect the chunked Mihon backup and pass unique source
+ IDs
+
+Consume the 0.21.3 backup flow inside the snapshot transaction, keeping sync timestamps on each row. Cover a second chunk in SQLite as well as the two-library round trip. Anikku has its own backup API.
+---
+ .../tachiyomi/data/sync/MangaSyncLibrary.kt   | 16 ++++++--
+ .../data/sync/MangaSyncRoundTripTest.kt       | 37 ++++++++++++++-----
+ 2 files changed, 41 insertions(+), 12 deletions(-)
+
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/sync/MangaSyncLibrary.kt b/app/src/main/java/eu/kanade/tachiyomi/data/sync/MangaSyncLibrary.kt
+index 94754ed..48b0264 100644
+--- a/app/src/main/java/eu/kanade/tachiyomi/data/sync/MangaSyncLibrary.kt
++++ b/app/src/main/java/eu/kanade/tachiyomi/data/sync/MangaSyncLibrary.kt
+@@ -14,6 +14,8 @@ import eu.kanade.tachiyomi.data.backup.models.BackupManga
+ import eu.kanade.tachiyomi.data.download.DownloadManager
+ import kotlinx.coroutines.currentCoroutineContext
+ import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.flow.onEach
++import kotlinx.coroutines.flow.toList
+ import tachiyomi.data.Database
+ import tachiyomi.data.manga.MangaMapper
+ import tachiyomi.domain.chapter.model.Chapter
+@@ -50,7 +52,11 @@ class MangaSyncLibrary(
+             entry.copy(favorite = false, dateAdded = 0, lastModifiedAt = removedAt, version = 0)
+         }
+         val works = backupWorks(tracked.values.toList()) + unfavorited
+-        Backup(backupManga = works, backupCategories = backupCategories(), backupSources = sourcesBackupCreator(works))
++        Backup(
++            backupManga = works,
++            backupCategories = backupCategories(),
++            backupSources = sourcesBackupCreator(works.mapTo(linkedSetOf(), BackupManga::source)),
++        )
+     }
+ 
+     suspend fun deletions(): Deletions = database.transactionWithResult {
+@@ -130,7 +136,11 @@ class MangaSyncLibrary(
+             }
+             val works = backupWorks(updated)
+             database.manga_syncQueries.finishInbound()
+-            Backup(backupManga = works, backupCategories = categories.rows, backupSources = sourcesBackupCreator(works))
++            Backup(
++                backupManga = works,
++                backupCategories = categories.rows,
++                backupSources = sourcesBackupCreator(works.mapTo(linkedSetOf(), BackupManga::source)),
++            )
+         }
+         mangasToRename.forEach { (manga, name) -> downloadManager.renameManga(manga, name) }
+         chaptersToRename.forEach { (manga, before, after) ->
+@@ -161,7 +171,7 @@ class MangaSyncLibrary(
+                     bookmarkModifiedAt = stamp?.bookmark_modified_at,
+                 )
+             }
+-        }
++        }.toList()
+     }
+ 
+     private suspend fun backupCategories(): List<BackupCategory> {
+diff --git a/app/src/test/java/eu/kanade/tachiyomi/data/sync/MangaSyncRoundTripTest.kt b/app/src/test/java/eu/kanade/tachiyomi/data/sync/MangaSyncRoundTripTest.kt
+index e96b2b4..486e40b 100644
+--- a/app/src/test/java/eu/kanade/tachiyomi/data/sync/MangaSyncRoundTripTest.kt
++++ b/app/src/test/java/eu/kanade/tachiyomi/data/sync/MangaSyncRoundTripTest.kt
+@@ -28,7 +28,6 @@ import tachiyomi.data.manga.MangaRepositoryImpl
+ import tachiyomi.data.track.TrackRepositoryImpl
+ import tachiyomi.domain.category.interactor.GetCategories
+ import tachiyomi.domain.chapter.model.ChapterUpdate
+-import tachiyomi.domain.history.interactor.GetHistory
+ import tachiyomi.domain.manga.model.Manga
+ import tachiyomi.domain.manga.model.MangaRemoteUpdate
+ import tachiyomi.domain.manga.model.MangaUpdate
+@@ -49,6 +48,25 @@ class MangaSyncRoundTripTest {
+         assertNull(publicMangaSourceUrl("https://reader.example/session/test"))
+     }
+ 
++    @Test
++    fun `snapshot includes every backup chunk and one source per id`() = runBlocking {
++        Device(File(directory, "bulk")).use { device ->
++            val entries = (0..100).map { index ->
++                Manga.create().copy(
++                    source = SOURCE,
++                    url = "/series/$index",
++                    title = "Book $index",
++                    favoriteAt = Clock.System.now(),
++                )
++            }
++            device.manga.insertNetworkManga(entries)
++            val snapshot = device.library.snapshot()
++            assertEquals(entries.size, snapshot.backupManga.size)
++            assertEquals(entries.map { it.url }.toSet(), snapshot.backupManga.map { it.url }.toSet())
++            assertEquals(listOf(SOURCE), snapshot.backupSources.map { it.sourceId })
++        }
++    }
++
+     @Test
+     fun `two SQLite bookshelves converge on unfavorite unread rewind and bookmark over v2`() = runBlocking {
+         val host = System.getenv("MIHON_TEST_SYNCYOMI_URL")
+@@ -116,7 +134,7 @@ class MangaSyncRoundTripTest {
+         private val db = DatabaseBindings.providesDatabase(driver)
+         val manga = MangaRepositoryImpl(db)
+         private val chapters = ChapterRepositoryImpl(db)
+-        private val categories = GetCategories(CategoryRepositoryImpl(db))
++        private val categories = CategoryRepositoryImpl(db)
+         private val source = mockk<HttpSource> {
+             every { id } returns SOURCE
+             every { name } returns "Test source"
+@@ -126,20 +144,21 @@ class MangaSyncRoundTripTest {
+             coEvery { get(SOURCE) } returns source
+             coEvery { getOrStub(SOURCE) } returns source
+         }
++        val library: MangaSyncLibrary
+         val service: MangaSyncService
+ 
+         init {
+             runBlocking { Database.Schema.create(driver).await() }
+-            val library = MangaSyncLibrary(
++            library = MangaSyncLibrary(
+                 db,
+                 MangaBackupCreator(
+-                    manga,
+-                    chapters,
+-                    TrackRepositoryImpl(db),
+-                    categories,
+-                    GetHistory(HistoryRepositoryImpl(db)),
++                    mangaRepository = manga,
++                    chapterRepository = chapters,
++                    categoryRepository = categories,
++                    historyRepository = HistoryRepositoryImpl(db),
++                    trackRepository = TrackRepositoryImpl(db),
+                 ),
+-                CategoriesBackupCreator(categories),
++                CategoriesBackupCreator(GetCategories(categories)),
+                 SourcesBackupCreator(sources),
+                 mockk(relaxed = true),
+                 sources,
