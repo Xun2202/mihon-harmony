@@ -5,18 +5,18 @@ Subject: [PATCH] ui: show dated history cards and pin glass navigation on More
 
 Shared Mihon and Anikku 0057. Open details from history cards, retain explicit resume and management actions. More provides a glass backdrop and keeps the controls visible.
 ---
- .../presentation/history/HistoryScreen.kt     |  35 +--
- .../history/components/HistoryItem.kt         |  76 +++----
+ .../presentation/history/HistoryScreen.kt     |  52 ++---
+ .../history/components/HistoryItem.kt         |  82 +++----
  .../eu/kanade/presentation/more/MoreScreen.kt | 209 +++++++++---------
  .../material/PinnedBrowsingGlass.kt           |  41 ++++
- 4 files changed, 204 insertions(+), 157 deletions(-)
+ 4 files changed, 204 insertions(+), 180 deletions(-)
  create mode 100644 presentation-core/src/main/java/tachiyomi/presentation/core/components/material/PinnedBrowsingGlass.kt
 
 diff --git a/app/src/main/java/eu/kanade/presentation/history/HistoryScreen.kt b/app/src/main/java/eu/kanade/presentation/history/HistoryScreen.kt
-index 9ba3be76a..63778a8bc 100644
+index a0dde51..63778a8 100644
 --- a/app/src/main/java/eu/kanade/presentation/history/HistoryScreen.kt
 +++ b/app/src/main/java/eu/kanade/presentation/history/HistoryScreen.kt
-@@ -1,15 +1,14 @@
+@@ -1,20 +1,14 @@
  package eu.kanade.presentation.history
  
 -import tachiyomi.presentation.core.components.material.rememberBrowsingTopAppBarScrollBehavior
@@ -26,14 +26,27 @@ index 9ba3be76a..63778a8bc 100644
  import androidx.compose.material3.SnackbarHost
  import androidx.compose.material3.SnackbarHostState
  import androidx.compose.runtime.Composable
+-import androidx.compose.runtime.getValue
+-import androidx.compose.runtime.remember
  import androidx.compose.ui.Modifier
+-import androidx.compose.ui.platform.LocalContext
+-import androidx.compose.ui.platform.LocalLocale
  import androidx.compose.ui.tooling.preview.PreviewLightDark
  import androidx.compose.ui.tooling.preview.PreviewParameter
+-import eu.kanade.domain.ui.UiPreferences
 +import androidx.compose.ui.unit.dp
  import eu.kanade.presentation.components.AppBar
  import eu.kanade.presentation.components.AppBarActions
  import eu.kanade.presentation.components.AppBarTitle
-@@ -23,12 +22,17 @@ import mihon.icons.materialsymbols.MaterialSymbols
+@@ -22,21 +16,23 @@ import eu.kanade.presentation.components.SearchToolbar
+ import eu.kanade.presentation.components.relativeDateText
+ import eu.kanade.presentation.history.components.HistoryItem
+ import eu.kanade.presentation.theme.TachiyomiPreviewTheme
+-import eu.kanade.presentation.util.rememberIs24HourSystem
+ import eu.kanade.tachiyomi.ui.history.HistoryViewModel
+ import kotlinx.datetime.LocalDate
+-import mihon.app.di.appGraph
+ import mihon.icons.materialsymbols.MaterialSymbols
  import mihon.icons.materialsymbols.rounded.DeleteSweep
  import tachiyomi.domain.history.model.HistoryWithRelations
  import tachiyomi.i18n.MR
@@ -48,14 +61,23 @@ index 9ba3be76a..63778a8bc 100644
  import tachiyomi.presentation.core.i18n.stringResource
  import tachiyomi.presentation.core.screens.EmptyScreen
  import tachiyomi.presentation.core.screens.LoadingScreen
+-import tachiyomi.presentation.core.util.collectAsState
 +import tachiyomi.presentation.core.util.plus
  
  @Composable
  fun HistoryScreen(
-@@ -103,30 +107,35 @@ private fun HistoryScreenContent(
+@@ -111,40 +107,36 @@ private fun HistoryScreenContent(
      onClickDelete: (HistoryWithRelations) -> Unit,
      onClickFavorite: (HistoryWithRelations) -> Unit,
  ) {
+-    val context = LocalContext.current
+-    val locale = LocalLocale.current
+-    val is24HourSystem = rememberIs24HourSystem()
+-    val timeFormat by remember { context.appGraph.uiPreferences.timeFormat }.collectAsState()
+-    val timeFormatter = remember(timeFormat, locale, is24HourSystem) {
+-        UiPreferences.timeFormat(timeFormat, locale.platformLocale, is24HourSystem)
+-    }
+-
 -    FastScrollLazyColumn(
 -        contentPadding = contentPadding,
 +    FastScrollPanoramaMasonry(
@@ -96,10 +118,12 @@ index 9ba3be76a..63778a8bc 100644
                      HistoryItem(
 -                        modifier = Modifier.animateItem(),
                          history = value,
+-                        timeFormatter = timeFormatter,
                          onClickCover = { onClickCover(value) },
                          onClickResume = { onClickResume(value) },
+                         onClickDelete = { onClickDelete(value) },
 diff --git a/app/src/main/java/eu/kanade/presentation/history/components/HistoryItem.kt b/app/src/main/java/eu/kanade/presentation/history/components/HistoryItem.kt
-index 6a08464cf..337afb8af 100644
+index 81bfa97..337afb8 100644
 --- a/app/src/main/java/eu/kanade/presentation/history/components/HistoryItem.kt
 +++ b/app/src/main/java/eu/kanade/presentation/history/components/HistoryItem.kt
 @@ -1,11 +1,14 @@
@@ -127,7 +151,7 @@ index 6a08464cf..337afb8af 100644
  import androidx.compose.ui.text.font.FontWeight
  import androidx.compose.ui.text.style.TextOverflow
  import androidx.compose.ui.tooling.preview.PreviewLightDark
-@@ -27,13 +31,11 @@ import eu.kanade.tachiyomi.util.lang.toTimestampString
+@@ -27,84 +31,69 @@ import eu.kanade.tachiyomi.util.lang.toTimestampString
  import mihon.icons.materialsymbols.MaterialSymbols
  import mihon.icons.materialsymbols.rounded.Delete
  import mihon.icons.materialsymbols.rounded.Favorite
@@ -136,13 +160,18 @@ index 6a08464cf..337afb8af 100644
  import tachiyomi.i18n.MR
 -import tachiyomi.presentation.core.components.material.padding
  import tachiyomi.presentation.core.i18n.stringResource
- 
--private val HistoryItemHeight = 96.dp
+-import java.time.format.DateTimeFormatter
+-import java.time.format.FormatStyle
 -
+-private val HistoryItemHeight = 96.dp
+ 
  @Composable
  fun HistoryItem(
      history: HistoryWithRelations,
-@@ -43,63 +45,55 @@ fun HistoryItem(
+-    timeFormatter: DateTimeFormatter,
+     onClickCover: () -> Unit,
+     onClickResume: () -> Unit,
+     onClickDelete: () -> Unit,
      onClickFavorite: () -> Unit,
      modifier: Modifier = Modifier,
  ) {
@@ -179,7 +208,9 @@ index 6a08464cf..337afb8af 100644
 -                style = textStyle,
 +                style = MaterialTheme.typography.bodyMedium,
              )
--            val readAt = remember { history.readAt?.toTimestampString() ?: "" }
+-            val readAt = remember(timeFormatter, history.readAt) {
+-                history.readAt?.toTimestampString(timeFormatter) ?: ""
+-            }
 +            val readAt = remember(history.readAt) { history.readAt?.toTimestampString() ?: "" }
              Text(
                  text = if (history.chapterNumber > -1) {
@@ -234,8 +265,16 @@ index 6a08464cf..337afb8af 100644
          }
      }
  }
+@@ -119,7 +108,6 @@ private fun HistoryItemPreviews(
+         Surface {
+             HistoryItem(
+                 history = historyWithRelations,
+-                timeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT),
+                 onClickCover = {},
+                 onClickResume = {},
+                 onClickDelete = {},
 diff --git a/app/src/main/java/eu/kanade/presentation/more/MoreScreen.kt b/app/src/main/java/eu/kanade/presentation/more/MoreScreen.kt
-index 8149898f7..cc05747a2 100644
+index 8149898..cc05747 100644
 --- a/app/src/main/java/eu/kanade/presentation/more/MoreScreen.kt
 +++ b/app/src/main/java/eu/kanade/presentation/more/MoreScreen.kt
 @@ -22,6 +22,7 @@ import mihon.icons.materialsymbols.roundedfilled.VolunteerActivism
@@ -468,7 +507,7 @@ index 8149898f7..cc05747a2 100644
      }
 diff --git a/presentation-core/src/main/java/tachiyomi/presentation/core/components/material/PinnedBrowsingGlass.kt b/presentation-core/src/main/java/tachiyomi/presentation/core/components/material/PinnedBrowsingGlass.kt
 new file mode 100644
-index 000000000..1be361106
+index 0000000..1be3611
 --- /dev/null
 +++ b/presentation-core/src/main/java/tachiyomi/presentation/core/components/material/PinnedBrowsingGlass.kt
 @@ -0,0 +1,41 @@

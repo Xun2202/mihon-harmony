@@ -1173,3 +1173,10 @@ gh release list --repo Xun2202/mihon-harmony
 漫画同步的冲突处理在专用的 SQLite 快照、变更时间记录和事务恢复中实现。已读和页码作为阅读进度一起更新，书签单独比较时间。普通文件备份继续调用上游恢复入口。漫画和 Anikku 视频分别使用各自的 SyncYomi API 密钥，请勿清空旧密钥的数据来测试。
 
 签名构建前运行 `MangaSync*` 和 `SyncYomi*` 测试。端到端用例通过 `scripts/with-test-syncyomi.py` 启动仅监听本机的 SyncYomi 1.7.4，让两套独立的 Mihon SQLite 书架往返同步。测试结束自动清理临时服务和数据。
+
+## 2026-12-15 适配 Mihon v0.21.3
+
+- 继续按 series 应用 107 张补丁。0005 在保存 CBZ 开关后插入卓易通保活设置。上游已移除下载时切长图的选项和实现。
+- 上游用 Compose 的 DownloadQueueList 替代 DownloadHolder 和 XML 布局。0010 直接收集条目状态，显示失败原因。0103 把单项暂停、继续、重新下载及网速接入新列表，拖动排序后仍按章节 ID 操作。下载器沿用原有暂停存储和断点恢复流程。
+- 0057 与后续时间线补丁共同保留历史卡片的 24 小时时间，0084 适配 WorkerInfoScreen 的上游改动。
+- 发布基线为 v0.21.3。用同一份补丁对稳定版浅克隆和完整历史分别执行 prepare-source.sh，版本提交前的源码树一致。上游 main 另有下载缓存改动，0001 仍在预警。

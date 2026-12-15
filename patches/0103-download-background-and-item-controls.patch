@@ -4,7 +4,10 @@ Date: Tue, 17 Nov 2026 16:26:48 +0000
 Subject: [PATCH] downloads: repair background ownership and per-item recovery
 
 Download-owned streaming keep-alive and persistent per-item pause/resume/restart with network-only speed. Shared audio/speed helpers are byte-identical to Anikku 0112; image pages retain their own recovery path.
+Bind per-item actions and speed directly to Compose queue rows. The manager
+resolves the selected chapter by id after reordering.
 ---
+ .../download/DownloadQueueList.kt             |  60 ++++
  .../components/ChapterDownloadIndicator.kt    |   5 +
  .../manga/components/MangaChapterListItem.kt  |   2 +-
  .../data/download/DownloadAudioKeepAlive.kt   | 120 ++++++++
@@ -17,19 +20,16 @@ Download-owned streaming keep-alive and persistent per-item pause/resume/restart
  .../tachiyomi/data/download/DownloadWorker.kt |  26 +-
  .../tachiyomi/data/download/Downloader.kt     | 277 ++++++++++++++----
  .../tachiyomi/data/download/model/Download.kt |  39 +++
- .../tachiyomi/ui/download/DownloadAdapter.kt  |   1 +
- .../tachiyomi/ui/download/DownloadHolder.kt   |  47 ++-
- .../ui/download/DownloadQueueViewModel.kt     |  34 +--
+ .../ui/download/DownloadQueueScreen.kt        |   2 +
+ .../ui/download/DownloadQueueViewModel.kt     |  13 +
  .../tachiyomi/ui/manga/MangaViewModel.kt      |   8 +-
  .../tachiyomi/ui/updates/UpdatesViewModel.kt  |   6 +-
- app/src/main/res/layout/download_item.xml     |  34 ++-
- app/src/main/res/menu/download_single.xml     |   3 +
  .../NavigationChromeDownloadAudioPumpTest.kt  | 126 ++++++++
  ...NavigationChromeDownloadItemControlTest.kt |  96 ++++++
  .../NavigationChromeDownloadItemSpeedTest.kt  |  34 +++
  ...NavigationChromeDownloadPausedStoreTest.kt | 127 ++++++++
  .../moko-resources/base/strings.xml           |   4 +
- 24 files changed, 1064 insertions(+), 120 deletions(-)
+ 22 files changed, 1051 insertions(+), 89 deletions(-)
  create mode 100644 app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadAudioKeepAlive.kt
  create mode 100644 app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadAudioPump.kt
  create mode 100644 app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadItemControl.kt
@@ -39,8 +39,147 @@ Download-owned streaming keep-alive and persistent per-item pause/resume/restart
  create mode 100644 app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadItemSpeedTest.kt
  create mode 100644 app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadPausedStoreTest.kt
 
+diff --git a/app/src/main/java/eu/kanade/presentation/download/DownloadQueueList.kt b/app/src/main/java/eu/kanade/presentation/download/DownloadQueueList.kt
+index 387d10a..aaa54cd 100644
+--- a/app/src/main/java/eu/kanade/presentation/download/DownloadQueueList.kt
++++ b/app/src/main/java/eu/kanade/presentation/download/DownloadQueueList.kt
+@@ -1,5 +1,6 @@
+ package eu.kanade.presentation.download
+ 
++import android.text.format.Formatter
+ import androidx.compose.animation.core.animateFloatAsState
+ import androidx.compose.foundation.MutatePriority
+ import androidx.compose.foundation.gestures.ScrollScope
+@@ -40,6 +41,7 @@ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.graphics.graphicsLayer
+ import androidx.compose.ui.layout.LayoutCoordinates
+ import androidx.compose.ui.layout.onGloballyPositioned
++import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.text.style.TextOverflow
+ import androidx.compose.ui.unit.Dp
+ import androidx.compose.ui.unit.dp
+@@ -53,6 +55,8 @@ import kotlinx.coroutines.flow.flowOf
+ import mihon.icons.materialsymbols.MaterialSymbols
+ import mihon.icons.materialsymbols.rounded.DragHandle
+ import mihon.icons.materialsymbols.rounded.MoreVert
++import mihon.icons.materialsymbols.roundedfilled.Pause
++import mihon.icons.materialsymbols.roundedfilled.PlayArrow
+ import sh.calvin.reorderable.ReorderableCollectionItemScope
+ import sh.calvin.reorderable.ReorderableItem
+ import sh.calvin.reorderable.rememberReorderableLazyListState
+@@ -70,6 +74,8 @@ fun DownloadQueueList(
+     onReorder: (List<Download>) -> Unit,
+     onMove: (Download, toTop: Boolean) -> Unit,
+     onMoveSeries: (Download, toTop: Boolean) -> Unit,
++    onToggle: (Download, pause: Boolean) -> Unit,
++    onRestart: (Download) -> Unit,
+     onCancel: (Download) -> Unit,
+     onCancelSeries: (Download) -> Unit,
+     modifier: Modifier = Modifier,
+@@ -188,6 +194,8 @@ fun DownloadQueueList(
+                             onDragStopped = onDragStopped,
+                             onMove = { toTop -> onMove(download, toTop) },
+                             onMoveSeries = { toTop -> onMoveSeries(download, toTop) },
++                            onToggle = { pause -> onToggle(download, pause) },
++                            onRestart = { onRestart(download) },
+                             onCancel = { onCancel(download) },
+                             onCancelSeries = { onCancelSeries(download) },
+                         )
+@@ -305,11 +313,20 @@ private fun ReorderableCollectionItemScope.DownloadQueueItem(
+     onDragStopped: () -> Unit,
+     onMove: (toTop: Boolean) -> Unit,
+     onMoveSeries: (toTop: Boolean) -> Unit,
++    onToggle: (pause: Boolean) -> Unit,
++    onRestart: () -> Unit,
+     onCancel: () -> Unit,
+     onCancelSeries: () -> Unit,
+     modifier: Modifier = Modifier,
+ ) {
+     val status by download.statusFlow.collectAsState()
++    val canPause = status == Download.State.DOWNLOADING || status == Download.State.QUEUE ||
++        status == Download.State.NOT_DOWNLOADED
++    val canControl = status != Download.State.DOWNLOADED
++    val toggleLabel = stringResource(
++        if (canPause) MR.strings.harmony_download_pause else MR.strings.harmony_download_resume,
++    )
++    val toggle = { onToggle(canPause) }
+     val progress by remember(download) { download.pagesProgressFlow() }.collectAsState(null)
+     val animatedProgress by animateFloatAsState(progress?.fraction ?: 0f, label = "progress")
+ 
+@@ -354,6 +371,19 @@ private fun ReorderableCollectionItemScope.DownloadQueueItem(
+                     overflow = TextOverflow.Ellipsis,
+                     style = MaterialTheme.typography.bodySmall,
+                 )
++                if (status == Download.State.DOWNLOADING || status == Download.State.PAUSED) {
++                    val detail = if (status == Download.State.PAUSED) {
++                        stringResource(MR.strings.harmony_download_paused)
++                    } else {
++                        val speed by download.speedBytesPerSecondFlow.collectAsState()
++                        Formatter.formatFileSize(LocalContext.current, speed.coerceAtLeast(0)) + "/s"
++                    }
++                    Text(
++                        text = detail,
++                        color = MaterialTheme.colorScheme.onSurfaceVariant,
++                        style = MaterialTheme.typography.bodySmall,
++                    )
++                }
+                 if (status == Download.State.ERROR) {
+                     val reason = download.error
+                     Text(
+@@ -375,7 +405,17 @@ private fun ReorderableCollectionItemScope.DownloadQueueItem(
+                         .padding(top = MaterialTheme.padding.extraSmall),
+                 )
+             }
++            IconButton(onClick = toggle, enabled = canControl) {
++                Icon(
++                    imageVector = if (canPause) MaterialSymbols.RoundedFilled.Pause else MaterialSymbols.RoundedFilled.PlayArrow,
++                    contentDescription = toggleLabel,
++                )
++            }
+             DownloadQueueItemMenu(
++                canControl = canControl,
++                toggleLabel = toggleLabel,
++                onToggle = toggle,
++                onRestart = onRestart,
+                 canMoveToTop = canMoveToTop,
+                 canMoveToBottom = canMoveToBottom,
+                 onMove = onMove,
+@@ -403,6 +443,10 @@ private fun ReorderableCollectionItemScope.DragHandle(onDragStarted: () -> Unit,
+ 
+ @Composable
+ private fun DownloadQueueItemMenu(
++    canControl: Boolean,
++    toggleLabel: String,
++    onToggle: () -> Unit,
++    onRestart: () -> Unit,
+     canMoveToTop: Boolean,
+     canMoveToBottom: Boolean,
+     onMove: (toTop: Boolean) -> Unit,
+@@ -420,6 +464,22 @@ private fun DownloadQueueItemMenu(
+             )
+         }
+         DropdownMenu(expanded = expanded, onDismissRequest = closeMenu) {
++            if (canControl) {
++                DropdownMenuItem(
++                    text = { Text(toggleLabel) },
++                    onClick = {
++                        closeMenu()
++                        onToggle()
++                    },
++                )
++                DropdownMenuItem(
++                    text = { Text(stringResource(MR.strings.harmony_download_restart)) },
++                    onClick = {
++                        closeMenu()
++                        onRestart()
++                    },
++                )
++            }
+             if (canMoveToTop) {
+                 DropdownMenuItem(
+                     text = { Text(stringResource(MR.strings.action_move_to_top)) },
 diff --git a/app/src/main/java/eu/kanade/presentation/manga/components/ChapterDownloadIndicator.kt b/app/src/main/java/eu/kanade/presentation/manga/components/ChapterDownloadIndicator.kt
-index d48a5d848..5c817577b 100644
+index d48a5d8..5c81757 100644
 --- a/app/src/main/java/eu/kanade/presentation/manga/components/ChapterDownloadIndicator.kt
 +++ b/app/src/main/java/eu/kanade/presentation/manga/components/ChapterDownloadIndicator.kt
 @@ -74,6 +74,11 @@ fun ChapterDownloadIndicator(
@@ -56,7 +195,7 @@ index d48a5d848..5c817577b 100644
              enabled = enabled,
              modifier = modifier,
 diff --git a/app/src/main/java/eu/kanade/presentation/manga/components/MangaChapterListItem.kt b/app/src/main/java/eu/kanade/presentation/manga/components/MangaChapterListItem.kt
-index c1ad3b9cc..b2f3096bc 100644
+index c1ad3b9..b2f3096 100644
 --- a/app/src/main/java/eu/kanade/presentation/manga/components/MangaChapterListItem.kt
 +++ b/app/src/main/java/eu/kanade/presentation/manga/components/MangaChapterListItem.kt
 @@ -205,7 +205,7 @@ private fun getSwipeAction(
@@ -70,7 +209,7 @@ index c1ad3b9cc..b2f3096bc 100644
              },
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadAudioKeepAlive.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadAudioKeepAlive.kt
 new file mode 100644
-index 000000000..0bba7df8a
+index 0000000..0bba7df
 --- /dev/null
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadAudioKeepAlive.kt
 @@ -0,0 +1,120 @@
@@ -196,7 +335,7 @@ index 000000000..0bba7df8a
 +}
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadAudioPump.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadAudioPump.kt
 new file mode 100644
-index 000000000..b94e3f2e3
+index 0000000..b94e3f2
 --- /dev/null
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadAudioPump.kt
 @@ -0,0 +1,55 @@
@@ -257,7 +396,7 @@ index 000000000..b94e3f2e3
 +}
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadItemControl.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadItemControl.kt
 new file mode 100644
-index 000000000..98c94dc7f
+index 0000000..98c94dc
 --- /dev/null
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadItemControl.kt
 @@ -0,0 +1,39 @@
@@ -302,7 +441,7 @@ index 000000000..98c94dc7f
 +}
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadItemSpeed.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadItemSpeed.kt
 new file mode 100644
-index 000000000..311db2cda
+index 0000000..311db2c
 --- /dev/null
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadItemSpeed.kt
 @@ -0,0 +1,35 @@
@@ -342,7 +481,7 @@ index 000000000..311db2cda
 +    }
 +}
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadManager.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadManager.kt
-index 3b45532b7..cb5b68028 100644
+index 3b45532..cb5b680 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadManager.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadManager.kt
 @@ -8,6 +8,7 @@ import eu.kanade.tachiyomi.data.download.model.Download
@@ -440,7 +579,7 @@ index 3b45532b7..cb5b68028 100644
                  .merge()
          }
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadProvider.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadProvider.kt
-index 3e12e3289..4bc84e93e 100644
+index 3e12e32..4bc84e9 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadProvider.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadProvider.kt
 @@ -51,6 +51,7 @@ class DownloadProvider(
@@ -452,7 +591,7 @@ index 3e12e3289..4bc84e93e 100644
          val downloadsDir = downloadsDir
          if (downloadsDir == null) {
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadStore.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadStore.kt
-index c0e3b75bc..1af005475 100644
+index c0e3b75..1af0054 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadStore.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadStore.kt
 @@ -42,17 +42,29 @@ class DownloadStore(
@@ -540,7 +679,7 @@ index c0e3b75bc..1af005475 100644
 -private data class DownloadObject(val mangaId: Long, val chapterId: Long, val order: Int)
 +private data class DownloadObject(val mangaId: Long, val chapterId: Long, val order: Int, val paused: Boolean = false)
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadWorker.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadWorker.kt
-index 0b6196ae4..bdf06a2cf 100644
+index 0b6196a..bdf06a2 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadWorker.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadWorker.kt
 @@ -13,7 +13,6 @@ import androidx.work.WorkManager
@@ -619,7 +758,7 @@ index 0b6196ae4..bdf06a2cf 100644
  
          fun isRunningFlow(context: Context): Flow<Boolean> {
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/Downloader.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/Downloader.kt
-index 58426b40a..f8b76ec04 100644
+index b95a52c..e8ee1e9 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/data/download/Downloader.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/Downloader.kt
 @@ -28,18 +28,19 @@ import kotlinx.coroutines.Job
@@ -1023,7 +1162,7 @@ index 58426b40a..f8b76ec04 100644
              }
  
              // When the page is ready, set page path, progress (just in case) and status
-@@ -664,7 +775,8 @@ class Downloader(
+@@ -662,7 +773,8 @@ class Downloader(
       * @param tmpDir the temporary directory of the download.
       * @param filename the filename of the image.
       */
@@ -1033,7 +1172,7 @@ index 58426b40a..f8b76ec04 100644
          page.status = Page.State.DownloadImage
          page.progress = 0
          return flow {
-@@ -672,28 +784,64 @@ class Downloader(
+@@ -670,28 +782,64 @@ class Downloader(
                  ?: tmpDir.createFile("$filename.tmp")!!
  
              val completedFile = try {
@@ -1105,7 +1244,7 @@ index 58426b40a..f8b76ec04 100644
                      true
                  } else {
                      false
-@@ -966,7 +1114,7 @@ class Downloader(
+@@ -947,7 +1095,7 @@ class Downloader(
              val queuedChapterIds = queue.mapTo(HashSet()) { it.chapter.id }
              val toAdd = downloads.filter { it.chapter.id !in queuedChapterIds }
              toAdd.forEach { download ->
@@ -1114,7 +1253,7 @@ index 58426b40a..f8b76ec04 100644
              }
              store.addAll(toAdd)
              queue + toAdd
-@@ -974,6 +1122,7 @@ class Downloader(
+@@ -955,6 +1103,7 @@ class Downloader(
      }
  
      private fun removeFromQueue(download: Download) {
@@ -1122,7 +1261,7 @@ index 58426b40a..f8b76ec04 100644
          _queueState.update {
              store.remove(download)
              if (download.status == Download.State.DOWNLOADING || download.status == Download.State.QUEUE) {
-@@ -1033,7 +1182,7 @@ class Downloader(
+@@ -1014,7 +1163,7 @@ class Downloader(
                      download.status = Download.State.NOT_DOWNLOADED
                  }
              }
@@ -1131,7 +1270,7 @@ index 58426b40a..f8b76ec04 100644
              store.clear()
              store.addAll(downloads)
              downloads
-@@ -1054,7 +1203,7 @@ class Downloader(
+@@ -1035,7 +1184,7 @@ class Downloader(
          edit()
  
          if (wasRunning) {
@@ -1141,7 +1280,7 @@ index 58426b40a..f8b76ec04 100644
      }
  
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/model/Download.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/model/Download.kt
-index 03f69efc3..2c475af43 100644
+index e0ae8ce..b19275f 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/data/download/model/Download.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/model/Download.kt
 @@ -1,14 +1,19 @@
@@ -1164,7 +1303,7 @@ index 03f69efc3..2c475af43 100644
  import tachiyomi.domain.chapter.model.Chapter
  import tachiyomi.domain.manga.model.Manga
  import kotlin.time.Duration.Companion.milliseconds
-@@ -42,8 +47,11 @@ data class Download(
+@@ -39,8 +44,11 @@ data class Download(
      val statusFlow = _statusFlow.asStateFlow()
      var status: State
          get() = _statusFlow.value
@@ -1176,7 +1315,7 @@ index 03f69efc3..2c475af43 100644
              _statusFlow.value = status
          }
  
-@@ -54,11 +62,41 @@ data class Download(
+@@ -51,11 +59,41 @@ data class Download(
      @Transient
      var error: String? = null
  
@@ -1218,211 +1357,55 @@ index 03f69efc3..2c475af43 100644
      @Transient
      val progressFlow = _pagesFlow
          .flatMapLatest { pages ->
-@@ -83,5 +121,6 @@ data class Download(
+@@ -80,5 +118,6 @@ data class Download(
          DOWNLOADING(2),
          DOWNLOADED(3),
          ERROR(4),
 +        PAUSED(5),
      }
  }
-diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadAdapter.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadAdapter.kt
-index 44ff8b110..fca107d70 100644
---- a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadAdapter.kt
-+++ b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadAdapter.kt
-@@ -22,6 +22,7 @@ class DownloadAdapter(val downloadItemListener: DownloadItemListener) : Flexible
- 
-     interface DownloadItemListener {
-         fun onItemReleased(position: Int)
-+        fun onToggleDownload(position: Int)
-         fun onMenuItemClick(position: Int, menuItem: MenuItem)
-     }
- }
-diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadHolder.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadHolder.kt
-index fa81b6f73..67419af28 100644
---- a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadHolder.kt
-+++ b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadHolder.kt
-@@ -1,7 +1,9 @@
- package eu.kanade.tachiyomi.ui.download
- 
-+import android.text.format.Formatter
- import android.view.View
- import androidx.recyclerview.widget.ItemTouchHelper
-+import androidx.recyclerview.widget.RecyclerView
- import eu.davidea.viewholders.FlexibleViewHolder
- import eu.kanade.tachiyomi.R
- import eu.kanade.tachiyomi.data.download.model.Download
-@@ -25,6 +27,11 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
-     init {
-         setDragHandleView(binding.reorder)
-         binding.menu.setOnClickListener { it.post { showPopupMenu(it) } }
-+        binding.toggleDownload.setOnClickListener {
-+            if (bindingAdapterPosition != RecyclerView.NO_POSITION) {
-+                adapter.downloadItemListener.onToggleDownload(bindingAdapterPosition)
-+            }
-+        }
-     }
- 
-     private lateinit var download: Download
-@@ -60,7 +67,12 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
-      * Updates the progress bar of the download.
-      */
-     fun notifyProgress() {
--        val pages = download.pages ?: return
-+        binding.downloadProgress.isIndeterminate = false
-+        val pages = download.pages
-+        if (pages == null) {
-+            binding.downloadProgress.progress = 0
-+            return
-+        }
-         if (binding.downloadProgress.max == 1) {
-             binding.downloadProgress.max = pages.size * 100
-         }
-@@ -72,13 +84,27 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
-      */
-     fun notifyDownloadedPages() {
-         val pages = download.pages
--        binding.downloadProgressText.text = when {
-+        val saved = pages?.let { "${download.downloadedImages}/${it.size}" }.orEmpty()
-+        val label = when {
-             download.status == Download.State.ERROR -> {
-                 view.context.stringResource(MR.strings.download_notifier_title_error)
-             }
--            pages == null -> ""
--            else -> "${download.downloadedImages}/${pages.size}"
-+            download.status == Download.State.PAUSED -> view.context.stringResource(MR.strings.harmony_download_paused)
-+            else -> ""
-+        }
-+        val text = listOf(label, saved).filter(String::isNotEmpty).joinToString(" · ")
-+        binding.downloadProgressText.text = if (download.status == Download.State.DOWNLOADING) {
-+            val speed = Formatter.formatFileSize(view.context, download.speedBytesPerSecond.coerceAtLeast(0))
-+            listOf(text, "$speed/s").filter(String::isNotEmpty).joinToString(" · ")
-+        } else {
-+            text
-         }
-+        val canPause = download.status.value <= Download.State.DOWNLOADING.value
-+        binding.toggleDownload.setImageResource(if (canPause) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
-+        binding.toggleDownload.contentDescription = view.context.stringResource(
-+            if (canPause) MR.strings.harmony_download_pause else MR.strings.harmony_download_resume,
-+        )
-+        binding.toggleDownload.isEnabled = download.status != Download.State.DOWNLOADED
-         // Harmony: error notifications are not shown inside 卓易通, so put the reason in the row itself.
-         val error = download.error.takeIf { download.status == Download.State.ERROR }
-         if (error != null) {
-@@ -105,9 +131,22 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
-     }
- 
-     private fun showPopupMenu(view: View) {
-+        if (bindingAdapterPosition == RecyclerView.NO_POSITION) return
-         view.popupMenu(
-             menuRes = R.menu.download_single,
-             initMenu = {
-+                findItem(R.id.pause_download).apply {
-+                    title = view.context.stringResource(MR.strings.harmony_download_pause)
-+                    isVisible = download.status.value <= Download.State.DOWNLOADING.value
-+                }
-+                findItem(R.id.resume_download).apply {
-+                    title = view.context.stringResource(MR.strings.harmony_download_resume)
-+                    isVisible = download.status == Download.State.PAUSED || download.status == Download.State.ERROR
-+                }
-+                findItem(R.id.restart_download).apply {
-+                    title = view.context.stringResource(MR.strings.harmony_download_restart)
-+                    isVisible = download.status != Download.State.DOWNLOADED
-+                }
-                 findItem(R.id.move_to_top).isVisible = bindingAdapterPosition > 1
-                 findItem(R.id.move_to_bottom).isVisible =
-                     bindingAdapterPosition != adapter.itemCount - 1
+diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueScreen.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueScreen.kt
+index 02b7581..a52235c 100644
+--- a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueScreen.kt
++++ b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueScreen.kt
+@@ -235,6 +235,8 @@ object DownloadQueueScreen : Screen() {
+                 onMove = viewModel::move,
+                 onMoveSeries = viewModel::moveSeries,
+                 onCancel = { viewModel.cancel(listOf(it)) },
++                onToggle = viewModel::toggleDownload,
++                onRestart = viewModel::restartDownload,
+                 onCancelSeries = viewModel::cancelSeries,
+                 modifier = Modifier.nestedScroll(nestedScrollConnection),
+             )
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueViewModel.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueViewModel.kt
-index 52239932b..8953fa337 100644
+index ccf100b..856be0a 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueViewModel.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueViewModel.kt
-@@ -11,18 +11,13 @@ import eu.kanade.tachiyomi.R
- import eu.kanade.tachiyomi.data.download.DownloadManager
- import eu.kanade.tachiyomi.data.download.model.Download
- import eu.kanade.tachiyomi.databinding.DownloadListBinding
--import eu.kanade.tachiyomi.source.model.Page
- import kotlinx.coroutines.Dispatchers
- import kotlinx.coroutines.Job
- import kotlinx.coroutines.flow.SharingStarted
- import kotlinx.coroutines.flow.StateFlow
- import kotlinx.coroutines.flow.WhileSubscribed
- import kotlinx.coroutines.flow.collectLatest
--import kotlinx.coroutines.flow.combine
- import kotlinx.coroutines.flow.debounce
--import kotlinx.coroutines.flow.distinctUntilChanged
--import kotlinx.coroutines.flow.filterNotNull
--import kotlinx.coroutines.flow.first
- import kotlinx.coroutines.flow.flowOn
- import kotlinx.coroutines.flow.map
- import kotlinx.coroutines.flow.stateIn
-@@ -78,6 +73,17 @@ class DownloadQueueViewModel(
-             reorder(downloads)
-         }
- 
-+        override fun onToggleDownload(position: Int) {
-+            val item = adapter?.getItem(position) as? DownloadItem ?: return
-+            viewModelScope.launch {
-+                if (item.download.status.value <= Download.State.DOWNLOADING.value) {
-+                    downloadManager.pauseDownload(item.download)
-+                } else if (item.download.status != Download.State.DOWNLOADED) {
-+                    downloadManager.resumeDownload(item.download)
-+                }
-+            }
-+        }
-+
-         /**
-          * Called when the menu item of a download is pressed
-          *
-@@ -88,6 +94,9 @@ class DownloadQueueViewModel(
-             val item = adapter?.getItem(position) ?: return
-             if (item is DownloadItem) {
-                 when (menuItem.itemId) {
-+                    R.id.pause_download -> viewModelScope.launch { downloadManager.pauseDownload(item.download) }
-+                    R.id.resume_download -> viewModelScope.launch { downloadManager.resumeDownload(item.download) }
-+                    R.id.restart_download -> viewModelScope.launch { downloadManager.restartDownload(item.download) }
-                     R.id.move_to_top, R.id.move_to_bottom -> {
-                         val headerItems = adapter?.headerItems ?: return
-                         val newDownloads = mutableListOf<Download>()
-@@ -195,18 +204,11 @@ class DownloadQueueViewModel(
-                 // Initial update of the downloaded pages
-                 onUpdateDownloadedPages(download)
-             }
--            Download.State.DOWNLOADED -> {
-+            else -> {
-                 cancelProgressJob(download)
-                 onUpdateProgress(download)
-                 onUpdateDownloadedPages(download)
-             }
--            Download.State.ERROR -> {
--                cancelProgressJob(download)
--                onUpdateDownloadedPages(download)
--            }
--            else -> {
--                /* unused */
--            }
-         }
+@@ -46,6 +46,19 @@ class DownloadQueueViewModel(
+         viewModelScope.launch { downloadManager.pauseDownloads() }
      }
  
-@@ -217,13 +219,11 @@ class DownloadQueueViewModel(
-      */
-     private fun launchProgressJob(download: Download) {
-         val job = viewModelScope.launch {
--            val pages = download.pagesFlow.filterNotNull().first()
--            val progressFlows = pages.map(Page::progressFlow)
--            combine(progressFlows, Array<Int>::sum)
--                .distinctUntilChanged()
-+            download.progressUpdates()
-                 .debounce(50.milliseconds)
-                 .collectLatest {
-                     onUpdateProgress(download)
-+                    onUpdateDownloadedPages(download)
-                 }
-         }
- 
++    fun toggleDownload(download: Download, pause: Boolean) {
++        viewModelScope.launch {
++            if (download.status == Download.State.DOWNLOADED) return@launch
++            if (pause) downloadManager.pauseDownload(download) else downloadManager.resumeDownload(download)
++        }
++    }
++
++    fun restartDownload(download: Download) {
++        viewModelScope.launch {
++            if (download.status != Download.State.DOWNLOADED) downloadManager.restartDownload(download)
++        }
++    }
++
+     fun clearQueue() {
+         viewModelScope.launch { downloadManager.clearQueue() }
+     }
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaViewModel.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaViewModel.kt
-index a37db420b..9afd9cce3 100644
+index 6dcc89f..07c6ac2 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaViewModel.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaViewModel.kt
-@@ -637,6 +637,7 @@ class MangaViewModel(
+@@ -634,6 +634,7 @@ class MangaViewModel(
              LibraryPreferences.ChapterSwipeAction.Download -> {
                  val downloadAction: ChapterDownloadAction = when (chapterItem.downloadState) {
                      Download.State.ERROR,
@@ -1430,7 +1413,7 @@ index a37db420b..9afd9cce3 100644
                      Download.State.NOT_DOWNLOADED,
                      -> ChapterDownloadAction.START_NOW
                      Download.State.QUEUE,
-@@ -738,8 +739,11 @@ class MangaViewModel(
+@@ -735,8 +736,11 @@ class MangaViewModel(
          when (action) {
              ChapterDownloadAction.START -> {
                  startDownload(items.map { it.chapter }, false)
@@ -1445,7 +1428,7 @@ index a37db420b..9afd9cce3 100644
              }
              ChapterDownloadAction.START_NOW -> {
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/updates/UpdatesViewModel.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/updates/UpdatesViewModel.kt
-index 0b6bd6947..34f649eef 100644
+index 0b6bd69..34f649e 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/ui/updates/UpdatesViewModel.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/ui/updates/UpdatesViewModel.kt
 @@ -269,8 +269,10 @@ class UpdatesViewModel(
@@ -1461,98 +1444,9 @@ index 0b6bd6947..34f649eef 100644
                      }
                  }
                  ChapterDownloadAction.START_NOW -> {
-diff --git a/app/src/main/res/layout/download_item.xml b/app/src/main/res/layout/download_item.xml
-index ca9851e53..db311652c 100644
---- a/app/src/main/res/layout/download_item.xml
-+++ b/app/src/main/res/layout/download_item.xml
-@@ -5,7 +5,7 @@
-     android:id="@+id/container"
-     android:layout_width="match_parent"
-     android:layout_height="wrap_content"
--    app:cardBackgroundColor="?android:attr/colorBackground"
-+    app:cardBackgroundColor="@android:color/transparent"
-     app:cardElevation="0dp"
-     app:cardForegroundColor="@color/draggable_card_foreground">
- 
-@@ -38,7 +38,7 @@
-             android:ellipsize="end"
-             android:maxLines="1"
-             android:textAppearance="?attr/textAppearanceBodyMedium"
--            app:layout_constraintEnd_toStartOf="@+id/download_progress_text"
-+            app:layout_constraintEnd_toStartOf="@+id/toggle_download"
-             app:layout_constraintStart_toEndOf="@+id/reorder"
-             app:layout_constraintTop_toTopOf="parent"
-             tools:text="Manga title" />
-@@ -53,7 +53,7 @@
-             android:maxLines="1"
-             android:textAppearance="?attr/textAppearanceBodyMedium"
-             android:textSize="12sp"
--            app:layout_constraintEnd_toStartOf="@+id/menu"
-+            app:layout_constraintEnd_toStartOf="@+id/toggle_download"
-             app:layout_constraintStart_toStartOf="@+id/manga_full_title"
-             app:layout_constraintTop_toBottomOf="@+id/manga_full_title"
-             tools:text="Chapter Title" />
-@@ -65,23 +65,37 @@
-             android:layout_marginTop="8dp"
-             android:layout_marginBottom="4dp"
-             app:layout_constraintBottom_toBottomOf="parent"
--            app:layout_constraintEnd_toStartOf="@+id/menu"
-+            app:layout_constraintEnd_toStartOf="@+id/toggle_download"
-             app:layout_constraintStart_toEndOf="@+id/reorder"
--            app:layout_constraintTop_toBottomOf="@+id/chapter_title" />
-+            app:layout_constraintTop_toBottomOf="@+id/download_progress_text" />
- 
-         <TextView
-             android:id="@+id/download_progress_text"
--            android:layout_width="wrap_content"
-+            android:layout_width="0dp"
-             android:layout_height="wrap_content"
--            android:layout_toEndOf="@id/manga_full_title"
-+            android:layout_marginTop="2dp"
-+            android:ellipsize="end"
-             android:maxLines="1"
-             android:textAppearance="?attr/textAppearanceBodyMedium"
-             android:textColor="?android:textColorSecondary"
-             android:textSize="12sp"
--            app:layout_constraintBottom_toBottomOf="@+id/manga_full_title"
-+            app:layout_constraintEnd_toStartOf="@+id/toggle_download"
-+            app:layout_constraintStart_toStartOf="@+id/manga_full_title"
-+            app:layout_constraintTop_toBottomOf="@+id/chapter_title"
-+            tools:text="25% · 128 MB · 2 MB/s" />
-+
-+        <ImageButton
-+            android:id="@+id/toggle_download"
-+            android:layout_width="40dp"
-+            android:layout_height="48dp"
-+            android:background="?attr/selectableItemBackgroundBorderless"
-+            android:contentDescription="@string/action_download"
-+            android:padding="8dp"
-+            app:layout_constraintBottom_toBottomOf="parent"
-             app:layout_constraintEnd_toStartOf="@+id/menu"
--            app:layout_constraintTop_toTopOf="@+id/manga_full_title"
--            tools:text="0/10" />
-+            app:layout_constraintTop_toTopOf="parent"
-+            app:srcCompat="@android:drawable/ic_media_pause"
-+            app:tint="?attr/colorOnBackground" />
- 
-         <ImageButton
-             android:id="@+id/menu"
-diff --git a/app/src/main/res/menu/download_single.xml b/app/src/main/res/menu/download_single.xml
-index 1cf14ff0c..b9bc972a5 100644
---- a/app/src/main/res/menu/download_single.xml
-+++ b/app/src/main/res/menu/download_single.xml
-@@ -1,5 +1,8 @@
- <?xml version="1.0" encoding="utf-8"?>
- <menu xmlns:android="http://schemas.android.com/apk/res/android">
-+    <item android:id="@+id/pause_download" android:title="@string/action_download" />
-+    <item android:id="@+id/resume_download" android:title="@string/action_download" />
-+    <item android:id="@+id/restart_download" android:title="@string/action_download" />
- 
-     <item
-         android:id="@+id/move_to_top"
 diff --git a/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadAudioPumpTest.kt b/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadAudioPumpTest.kt
 new file mode 100644
-index 000000000..c6d849736
+index 0000000..c6d8497
 --- /dev/null
 +++ b/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadAudioPumpTest.kt
 @@ -0,0 +1,126 @@
@@ -1684,7 +1578,7 @@ index 000000000..c6d849736
 +}
 diff --git a/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadItemControlTest.kt b/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadItemControlTest.kt
 new file mode 100644
-index 000000000..ad1e6deae
+index 0000000..ad1e6de
 --- /dev/null
 +++ b/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadItemControlTest.kt
 @@ -0,0 +1,96 @@
@@ -1786,7 +1680,7 @@ index 000000000..ad1e6deae
 +}
 diff --git a/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadItemSpeedTest.kt b/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadItemSpeedTest.kt
 new file mode 100644
-index 000000000..9399fcbe7
+index 0000000..9399fcb
 --- /dev/null
 +++ b/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadItemSpeedTest.kt
 @@ -0,0 +1,34 @@
@@ -1826,7 +1720,7 @@ index 000000000..9399fcbe7
 +}
 diff --git a/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadPausedStoreTest.kt b/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadPausedStoreTest.kt
 new file mode 100644
-index 000000000..eb32c6842
+index 0000000..eb32c68
 --- /dev/null
 +++ b/app/src/test/java/eu/kanade/tachiyomi/data/download/NavigationChromeDownloadPausedStoreTest.kt
 @@ -0,0 +1,127 @@
@@ -1958,10 +1852,10 @@ index 000000000..eb32c6842
 +    }
 +}
 diff --git a/i18n/src/commonMain/moko-resources/base/strings.xml b/i18n/src/commonMain/moko-resources/base/strings.xml
-index e332918bc..1396bafc6 100644
+index 46eba05..0222557 100644
 --- a/i18n/src/commonMain/moko-resources/base/strings.xml
 +++ b/i18n/src/commonMain/moko-resources/base/strings.xml
-@@ -1107,4 +1107,8 @@
+@@ -1113,4 +1113,8 @@
      <string name="donationCampaign.paragraph3">Regardless, Mihon will continue to be maintained by me and the volunteers, and it will stay open source.</string>
      <string name="donationCampaign.contactPlatform">Discord</string>
      <string name="donationCampaign.dismiss">Dismiss</string>

@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Xun2202 <98207886+Xun2202@users.noreply.github.com>
 Date: Sun, 11 Oct 2026 12:36:58 +0000
-Subject: [PATCH] downloads: finish chapters with fewer SAF copies and
- show why a download failed
+Subject: [PATCH] downloads: finish chapters with fewer SAF copies and show why
+ a download failed
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -25,9 +25,8 @@ notification or log line, and error notifications are not shown inside 卓易通
   X: <error>" when pages errored, otherwise the unexpected folder contents.
   stop() marks interrupted downloads with a readable reason; every other error
   path records its message too.
-- Download.error + fail(message); DownloadHolder shows "Error" in the progress
-  column and "Error: <reason>" under the chapter name (up to 3 lines);
-  DownloadQueueViewModel refreshes the row when a download enters ERROR.
+- Download.error + fail(message). Compose queue rows collect statusFlow
+  and show a failure reason under the chapter name, up to three lines.
 - Strings harmony_download_unexpected_files / harmony_download_pages_failed /
   harmony_download_error_prefix / harmony_download_interrupted in i18n base,
   zh-rCN and zh-rTW.
@@ -35,16 +34,48 @@ notification or log line, and error notifications are not shown inside 卓易通
 Per-page .tmp -> .<ext> renames are unchanged: the extension is only known after
 the response, and pages are small. Animeko is not affected (no SAF).
 ---
+ .../download/DownloadQueueList.kt             |  15 +++
  .../tachiyomi/data/download/Downloader.kt     |  62 +++++++--
  .../tachiyomi/data/download/model/Download.kt |  13 ++
- .../tachiyomi/ui/download/DownloadHolder.kt   |  25 +++-
- .../ui/download/DownloadQueueViewModel.kt     |   5 +-
  .../core/common/storage/UniFileExtensions.kt  | 118 ++++++++++++------
  .../common/storage/UniFileExtensionsTest.kt   |  53 +++++++-
- 6 files changed, 220 insertions(+), 56 deletions(-)
+ 5 files changed, 209 insertions(+), 52 deletions(-)
 
+diff --git a/app/src/main/java/eu/kanade/presentation/download/DownloadQueueList.kt b/app/src/main/java/eu/kanade/presentation/download/DownloadQueueList.kt
+index 7e1c1ab..387d10a 100644
+--- a/app/src/main/java/eu/kanade/presentation/download/DownloadQueueList.kt
++++ b/app/src/main/java/eu/kanade/presentation/download/DownloadQueueList.kt
+@@ -309,6 +309,7 @@ private fun ReorderableCollectionItemScope.DownloadQueueItem(
+     onCancelSeries: () -> Unit,
+     modifier: Modifier = Modifier,
+ ) {
++    val status by download.statusFlow.collectAsState()
+     val progress by remember(download) { download.pagesProgressFlow() }.collectAsState(null)
+     val animatedProgress by animateFloatAsState(progress?.fraction ?: 0f, label = "progress")
+ 
+@@ -353,6 +354,20 @@ private fun ReorderableCollectionItemScope.DownloadQueueItem(
+                     overflow = TextOverflow.Ellipsis,
+                     style = MaterialTheme.typography.bodySmall,
+                 )
++                if (status == Download.State.ERROR) {
++                    val reason = download.error
++                    Text(
++                        text = if (reason == null) {
++                            stringResource(MR.strings.download_notifier_title_error)
++                        } else {
++                            stringResource(MR.strings.harmony_download_error_prefix, reason)
++                        },
++                        maxLines = 3,
++                        overflow = TextOverflow.Ellipsis,
++                        color = MaterialTheme.colorScheme.error,
++                        style = MaterialTheme.typography.bodySmall,
++                    )
++                }
+                 LinearProgressIndicator(
+                     progress = { animatedProgress },
+                     modifier = Modifier
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/Downloader.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/Downloader.kt
-index d5ad647..7c7ee0d 100644
+index 35e269c..44fe021 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/data/download/Downloader.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/Downloader.kt
 @@ -185,7 +185,7 @@ class Downloader(
@@ -155,10 +186,10 @@ index d5ad647..7c7ee0d 100644
       * Gets the image from the filesystem if it exists or downloads it otherwise.
       *
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/download/model/Download.kt b/app/src/main/java/eu/kanade/tachiyomi/data/download/model/Download.kt
-index 30201c1..03f69ef 100644
+index df2920b..e0ae8ce 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/data/download/model/Download.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/download/model/Download.kt
-@@ -43,9 +43,22 @@ data class Download(
+@@ -40,9 +40,22 @@ data class Download(
      var status: State
          get() = _statusFlow.value
          set(status) {
@@ -181,80 +212,6 @@ index 30201c1..03f69ef 100644
      @Transient
      val progressFlow = _pagesFlow
          .flatMapLatest { pages ->
-diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadHolder.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadHolder.kt
-index 514357d..fa81b6f 100644
---- a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadHolder.kt
-+++ b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadHolder.kt
-@@ -7,6 +7,8 @@ import eu.kanade.tachiyomi.R
- import eu.kanade.tachiyomi.data.download.model.Download
- import eu.kanade.tachiyomi.databinding.DownloadItemBinding
- import eu.kanade.tachiyomi.util.view.popupMenu
-+import tachiyomi.core.common.i18n.stringResource
-+import tachiyomi.i18n.MR
- 
- /**
-  * Class used to hold the data of a download.
-@@ -36,6 +38,7 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
-         this.download = download
-         // Update the chapter name.
-         binding.chapterTitle.text = download.chapter.name
-+        binding.chapterTitle.maxLines = 1
- 
-         // Update the manga title
-         binding.mangaFullTitle.text = download.manga.title
-@@ -49,8 +52,8 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
-         } else {
-             binding.downloadProgress.max = pages.size * 100
-             notifyProgress()
--            notifyDownloadedPages()
-         }
-+        notifyDownloadedPages()
-     }
- 
-     /**
-@@ -68,8 +71,24 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
-      * Updates the text field of the number of downloaded pages.
-      */
-     fun notifyDownloadedPages() {
--        val pages = download.pages ?: return
--        binding.downloadProgressText.text = "${download.downloadedImages}/${pages.size}"
-+        val pages = download.pages
-+        binding.downloadProgressText.text = when {
-+            download.status == Download.State.ERROR -> {
-+                view.context.stringResource(MR.strings.download_notifier_title_error)
-+            }
-+            pages == null -> ""
-+            else -> "${download.downloadedImages}/${pages.size}"
-+        }
-+        // Harmony: error notifications are not shown inside 卓易通, so put the reason in the row itself.
-+        val error = download.error.takeIf { download.status == Download.State.ERROR }
-+        if (error != null) {
-+            binding.chapterTitle.maxLines = 3
-+            binding.chapterTitle.text = download.chapter.name + "\n" +
-+                view.context.stringResource(MR.strings.harmony_download_error_prefix, error)
-+        } else {
-+            binding.chapterTitle.maxLines = 1
-+            binding.chapterTitle.text = download.chapter.name
-+        }
-     }
- 
-     override fun onItemReleased(position: Int) {
-diff --git a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueViewModel.kt b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueViewModel.kt
-index 4dd9394..5223993 100644
---- a/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueViewModel.kt
-+++ b/app/src/main/java/eu/kanade/tachiyomi/ui/download/DownloadQueueViewModel.kt
-@@ -200,7 +200,10 @@ class DownloadQueueViewModel(
-                 onUpdateProgress(download)
-                 onUpdateDownloadedPages(download)
-             }
--            Download.State.ERROR -> cancelProgressJob(download)
-+            Download.State.ERROR -> {
-+                cancelProgressJob(download)
-+                onUpdateDownloadedPages(download)
-+            }
-             else -> {
-                 /* unused */
-             }
 diff --git a/core/common/src/main/kotlin/tachiyomi/core/common/storage/UniFileExtensions.kt b/core/common/src/main/kotlin/tachiyomi/core/common/storage/UniFileExtensions.kt
 index 80c9c93..8834377 100644
 --- a/core/common/src/main/kotlin/tachiyomi/core/common/storage/UniFileExtensions.kt

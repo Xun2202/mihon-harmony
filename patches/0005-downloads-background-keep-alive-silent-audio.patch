@@ -79,12 +79,12 @@ index 8f62976..70073a8 100644
  
          <provider
 diff --git a/app/src/main/java/eu/kanade/presentation/more/settings/screen/SettingsDownloadScreen.kt b/app/src/main/java/eu/kanade/presentation/more/settings/screen/SettingsDownloadScreen.kt
-index 7dfbd60..137d2e5 100644
+index 17035b8..8f605c9 100644
 --- a/app/src/main/java/eu/kanade/presentation/more/settings/screen/SettingsDownloadScreen.kt
 +++ b/app/src/main/java/eu/kanade/presentation/more/settings/screen/SettingsDownloadScreen.kt
-@@ -48,6 +48,11 @@ object SettingsDownloadScreen : SearchableSettings {
-                 title = stringResource(MR.strings.split_tall_images),
-                 subtitle = stringResource(MR.strings.split_tall_images_summary),
+@@ -43,6 +43,11 @@ object SettingsDownloadScreen : SearchableSettings {
+                 preference = downloadPreferences.saveChaptersAsCBZ,
+                 title = stringResource(MR.strings.save_chapter_as_cbz),
              ),
 +            Preference.PreferenceItem.SwitchPreference(
 +                preference = downloadPreferences.keepAliveInBackground,
@@ -134,7 +134,7 @@ index d7c65ee..0b6196a 100644
              while (networkIssue == null && downloader.isRunning) {
                  delay(1.seconds)
 diff --git a/app/src/main/java/eu/kanade/tachiyomi/data/library/LibraryUpdateWorker.kt b/app/src/main/java/eu/kanade/tachiyomi/data/library/LibraryUpdateWorker.kt
-index 8e2d9f4..54e1231 100644
+index 4a066a0..8c21307 100644
 --- a/app/src/main/java/eu/kanade/tachiyomi/data/library/LibraryUpdateWorker.kt
 +++ b/app/src/main/java/eu/kanade/tachiyomi/data/library/LibraryUpdateWorker.kt
 @@ -25,6 +25,7 @@ import eu.kanade.tachiyomi.data.notification.Notifications
@@ -303,12 +303,12 @@ index 0000000..3df906d
 +    private const val BYTES_PER_FRAME = 2
 +}
 diff --git a/domain/src/main/java/tachiyomi/domain/download/service/DownloadPreferences.kt b/domain/src/main/java/tachiyomi/domain/download/service/DownloadPreferences.kt
-index 5795dc8..b85311c 100644
+index d2fb65a..1679612 100644
 --- a/domain/src/main/java/tachiyomi/domain/download/service/DownloadPreferences.kt
 +++ b/domain/src/main/java/tachiyomi/domain/download/service/DownloadPreferences.kt
-@@ -21,6 +21,12 @@ class DownloadPreferences(
+@@ -19,6 +19,12 @@ class DownloadPreferences(
  
-     val splitTallImages: Preference<Boolean> = preferenceStore.getBoolean("split_tall_images", true)
+     val saveChaptersAsCBZ: Preference<Boolean> = preferenceStore.getBoolean("save_chapter_as_cbz", true)
  
 +    // HarmonyOS 卓易通 suspends the process in the background; play a silent track while jobs run.
 +    val keepAliveInBackground: Preference<Boolean> = preferenceStore.getBoolean(
@@ -320,13 +320,13 @@ index 5795dc8..b85311c 100644
  
      val removeAfterReadSlots: Preference<Int> = preferenceStore.getInt("remove_after_read_slots", -1)
 diff --git a/i18n/src/commonMain/moko-resources/base/strings.xml b/i18n/src/commonMain/moko-resources/base/strings.xml
-index dbbbca5..1e68283 100644
+index 32e6dca..3273e56 100644
 --- a/i18n/src/commonMain/moko-resources/base/strings.xml
 +++ b/i18n/src/commonMain/moko-resources/base/strings.xml
-@@ -546,6 +546,17 @@
+@@ -551,6 +551,17 @@
+     <string name="auto_download_while_reading">Auto download while reading</string>
+     <string name="download_ahead_info">Only works if the current chapter + the next one are already downloaded.</string>
      <string name="save_chapter_as_cbz">Save as CBZ archive</string>
-     <string name="split_tall_images">Split tall images</string>
-     <string name="split_tall_images_summary">Improves reader performance</string>
 +    <string name="harmony_download_unexpected_files">Download folder has unexpected contents: %1$s</string>
 +    <string name="harmony_download_pages_failed">%1$d page(s) failed to download, e.g. page %2$d: %3$s</string>
 +    <string name="harmony_download_error_prefix">Error: %1$s</string>
@@ -342,7 +342,7 @@ index dbbbca5..1e68283 100644
      <string name="pref_download_concurrent_pages">Concurrent page downloads</string>
      <string name="pref_download_concurrent_pages_summary">Pages downloaded simultaneously per source</string>
 diff --git a/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml b/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
-index a711580..d5326e7 100644
+index 2150847..49df166 100644
 --- a/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
 +++ b/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
 @@ -566,6 +566,17 @@
@@ -364,7 +364,7 @@ index a711580..d5326e7 100644
      <string name="download_notifier_split_page_path_not_found">未找到第 %d 页的文件路径</string>
      <string name="pref_reset_viewer_flags">重置各作品阅读器独立设置</string>
 diff --git a/i18n/src/commonMain/moko-resources/zh-rTW/strings.xml b/i18n/src/commonMain/moko-resources/zh-rTW/strings.xml
-index 4d19496..b8dba4f 100644
+index 1b84421..c682d72 100644
 --- a/i18n/src/commonMain/moko-resources/zh-rTW/strings.xml
 +++ b/i18n/src/commonMain/moko-resources/zh-rTW/strings.xml
 @@ -567,6 +567,17 @@
